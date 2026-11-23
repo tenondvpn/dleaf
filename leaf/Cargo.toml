@@ -48,6 +48,9 @@ default-openssl = [
     "openssl-aead",
     "openssl-tls",
     "reqwest",
+    # 流量计数（stat_manager）：Android 用这个组合构建，缺了它 traffic_bytes() 恒为 0，
+    # 界面上下行流量全是 0，健康监控也无法按流量判断隧道停滞。default-ring / default-ios 已带。
+    "stat",
 ]
 
 # Grouping all features
