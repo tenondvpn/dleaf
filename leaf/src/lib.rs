@@ -484,6 +484,11 @@ pub fn tun_stats() -> String {
     option::tun_stats::json()
 }
 
+/// 最近连接的流向记录（JSON 行），取走即清空。只有 `FLOW_LOG=1` 时才有内容，见 `app::flow_log`。
+pub fn flow_log_drain() -> String {
+    app::flow_log::drain()
+}
+
 pub fn get_status() -> String {
     common::sync_valid_routes::GetValidRoutes()
 }

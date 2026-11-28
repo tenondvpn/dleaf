@@ -652,12 +652,22 @@ impl Router {
         Ok(())
     }
 
+    /// Test/diagnostic: (pac_enabled, domain_resolve, has_mmdb, local_country).
+    pub fn pac_state(&self) -> (bool, bool, bool, String) {
+        (self.pac_enabled, self.domain_resolve, self.pac_mmdb.is_some(), self.pac_local_country.clone())
+    }
+
     pub async fn pick_route(&self, sess: &Session) -> Result<&String> {
+        self.pick_route_why(sess).await.map(|(tag, _)| tag)
+    }
+
+    /// [`pick_route`] plus WHY: which step decided.  Only used for the flow log; the decision is the same.
+    pub async fn pick_route_why(&self, sess: &Session) -> Result<(&String, &'static str)> {
         // Explicit domain/IP rules (e.g. GFW-blocked proxy_suffixes) must win over
         // PAC geo bypass, otherwise poisoned DNS can send github.com Direct in CN.
         for rule in &self.rules {
             if rule.apply(sess) {
-                return Ok(&rule.target);
+                return Ok((&rule.target, "rule"));
             }
         }
 
@@ -666,7 +676,10 @@ impl Router {
                 "[PAC] direct {} (same country as {})",
                 sess.destination, self.pac_local_country
             );
-            return Ok(&self.pac_direct_tag);
+            return Ok((
+                &self.pac_direct_tag,
+                if sess.destination.is_domain() { "pac-site" } else { "pac-geoip-ip" },
+            ));
         }
         if sess.destination.is_domain() && self.domain_resolve {
             let domain = sess
@@ -701,7 +714,7 @@ impl Router {
                 );
                 for rule in &self.rules {
                     if rule.apply(&new_sess) {
-                        return Ok(&rule.target);
+                        return Ok((&rule.target, "rule-by-resolved-ip"));
                     }
                 }
                 // Use the original domain session for PAC site matching. Never treat
@@ -711,11 +724,41 @@ impl Router {
                         "[PAC] direct {} (same country as {})",
                         sess.destination, self.pac_local_country
                     );
-                    return Ok(&self.pac_direct_tag);
+                    return Ok((&self.pac_direct_tag, "pac-site"));
+                }
+                // A domain site.dat does not know: when the answer came from a TRUSTED resolver (DoT, or TCP DNS
+                // through the tunnel - never plain UDP, which can be forged into a domestic address), the resolved
+                // addresses decide: all of them in the local country -> direct.
+                if self.pac_enabled && self.resolved_ips_are_local(&ips) {
+                    debug!(
+                        "[PAC] direct {} (resolved {:?} are in {})",
+                        sess.destination, ips, self.pac_local_country
+                    );
+                    return Ok((&self.pac_direct_tag, "pac-geoip-resolved"));
                 }
             }
         }
         Err(anyhow!("no matching rules"))
+    }
+
+    /// True when the DNS answers can be believed (an encrypted resolver) and every address is in the local country.
+    fn resolved_ips_are_local(&self, ips: &[IpAddr]) -> bool {
+        if !(option::dns_dot() || option::dns_via_socks().is_some()) {
+            return false;
+        }
+        self.ips_all_in_local_country(ips)
+    }
+
+    fn ips_all_in_local_country(&self, ips: &[IpAddr]) -> bool {
+        let Some(reader) = self.pac_mmdb.as_ref() else { return false };
+        !ips.is_empty()
+            && ips
+                .iter()
+                .all(|ip| !Self::is_fake(ip) && ip_in_country(reader, *ip, &self.pac_local_country))
+    }
+
+    fn is_fake(ip: &IpAddr) -> bool {
+        matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 198 && (v4.octets()[1] == 18 || v4.octets()[1] == 19))
     }
 
     async fn pac_should_direct(&self, sess: &Session) -> bool {
@@ -808,6 +851,16 @@ mod tests {
     // skipped (not failed) when the assets are not present.
 
     fn app_assets() -> std::path::PathBuf {
+        let p2p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("p2p-network")
+            .join("p2p_vpn")
+            .join("assets")
+            .join("leaf");
+        if p2p.join("geo.mmdb").exists() {
+            return p2p;
+        }
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -972,6 +1025,33 @@ mod tests {
             "route resolve must be bounded, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn resolved_addresses_decide_only_when_all_are_local() {
+        let Some(r) = pac_router("CN", Vec::new(), false) else { return };
+        if r.pac_mmdb.is_none() {
+            return;
+        }
+        let cn: IpAddr = "114.114.114.114".parse().unwrap();
+        let cn2: IpAddr = "223.5.5.5".parse().unwrap();
+        let foreign: IpAddr = "8.8.8.8".parse().unwrap();
+        let fake: IpAddr = "198.18.0.7".parse().unwrap();
+        assert!(r.ips_all_in_local_country(&[cn, cn2]));
+        assert!(!r.ips_all_in_local_country(&[cn, foreign]), "one foreign address keeps it on the proxy");
+        assert!(!r.ips_all_in_local_country(&[foreign]));
+        assert!(!r.ips_all_in_local_country(&[fake]), "a fake-DNS address says nothing about the country");
+        assert!(!r.ips_all_in_local_country(&[]));
+    }
+
+    #[tokio::test]
+    async fn untrusted_plain_dns_never_decides() {
+        // DNS_DOT / DNS_VIA_SOCKS are unset in this test binary, so the answers are not trusted.
+        let Some(r) = pac_router("CN", Vec::new(), false) else { return };
+        if r.pac_mmdb.is_none() {
+            return;
+        }
+        assert!(!r.resolved_ips_are_local(&["114.114.114.114".parse().unwrap()]));
     }
 
     #[tokio::test]

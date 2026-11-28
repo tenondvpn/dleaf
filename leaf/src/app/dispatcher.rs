@@ -130,10 +130,17 @@ impl Dispatcher {
                 Box::new(lhs)
             };
 
+        let mut flow_why: &'static str = "default";
+        let mut flow_route_ms: u64 = 0;
         let outbound = {
             let route_start = tokio::time::Instant::now();
             let router = self.router.read().await;
-            match router.pick_route(&sess).await {
+            let picked = router.pick_route_why(&sess).await;
+            flow_route_ms = route_start.elapsed().as_millis() as u64;
+            match picked.map(|(tag, why)| {
+                flow_why = why;
+                tag
+            }) {
                 Ok(tag) => {
                     trace!(
                         "[LEAF-PERF][DISPATCH][TCP] picked route [{}] for {} -> {} in {}ms",
@@ -212,6 +219,7 @@ impl Dispatcher {
                         e
                     );
                 log_request(&sess, h.tag(), h.color(), None);
+                super::flow_log::record(&sess, h.tag(), flow_why, flow_route_ms, None, false);
                 return;
             }
         };
@@ -256,6 +264,16 @@ impl Dispatcher {
                 .await
                 {
                     Ok((up_count, down_count)) => {
+                        super::flow_log::record_with_bytes(
+                            &sess,
+                            h.tag(),
+                            flow_why,
+                            flow_route_ms,
+                            Some(elapsed.as_millis() as u64),
+                            true,
+                            up_count,
+                            down_count,
+                        );
                         trace!(
                             "[LEAF-PERF][DISPATCH][TCP] link done {} <-> {} up={} down={} via [{}] total={}ms",
                             &sess.source,
@@ -267,6 +285,7 @@ impl Dispatcher {
                         );
                     }
                     Err(e) => {
+                        super::flow_log::record(&sess, h.tag(), flow_why, flow_route_ms, Some(elapsed.as_millis() as u64), true);
                         trace!(
                             "[LEAF-PERF][DISPATCH][TCP] link error {} <-> {} via [{}] total={}ms: {}",
                             &sess.source,
@@ -289,6 +308,7 @@ impl Dispatcher {
                 );
 
                 log_request(&sess, h.tag(), h.color(), None);
+                super::flow_log::record(&sess, h.tag(), flow_why, flow_route_ms, None, false);
 
                 if let Err(e) = lhs.shutdown().await {
                     debug!(
@@ -309,10 +329,17 @@ impl Dispatcher {
             "[LEAF-PERF][DISPATCH][UDP] begin {} -> {}",
             sess.source, sess.destination
         );
+        let mut flow_why: &'static str = "default";
+        let mut flow_route_ms: u64 = 0;
         let outbound = {
             let route_start = tokio::time::Instant::now();
             let router = self.router.read().await;
-            match router.pick_route(&sess).await {
+            let picked = router.pick_route_why(&sess).await;
+            flow_route_ms = route_start.elapsed().as_millis() as u64;
+            match picked.map(|(tag, why)| {
+                flow_why = why;
+                tag
+            }) {
                 Ok(tag) => {
                     trace!(
                         "[LEAF-PERF][DISPATCH][UDP] picked route [{}] for {} -> {} in {}ms",
@@ -388,6 +415,7 @@ impl Dispatcher {
                 );
 
                 log_request(&sess, h.tag(), h.color(), Some(elapsed.as_millis()));
+                super::flow_log::record(&sess, h.tag(), flow_why, flow_route_ms, Some(elapsed.as_millis() as u64), true);
 
                 #[cfg(feature = "stat")]
                 if *crate::option::ENABLE_STATS {
@@ -410,6 +438,7 @@ impl Dispatcher {
                     e
                 );
                 log_request(&sess, h.tag(), h.color(), None);
+                super::flow_log::record(&sess, h.tag(), flow_why, flow_route_ms, None, false);
                 Err(e)
             }
         }

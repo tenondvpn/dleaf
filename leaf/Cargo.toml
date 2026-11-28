@@ -38,6 +38,8 @@ default-ios = [
     "outbound-direct",
     "outbound-drop",
     "outbound-shadowsocks",
+    # DNS over TLS（DnsClient 先对 dns-server 直连 853，通了就不走隧道）。
+    "rustls-tls",
     # 健康监控按流量计数判断隧道是否停滞（stat_manager）；没有它 traffic_bytes() 恒为 0。
     "stat",
 ]
@@ -187,7 +189,7 @@ chrono = "0.4"
 colored = "2.0"
 
 # TLS/rustls/QUIC
-tokio-rustls = { version = "0.23", optional = true }
+tokio-rustls = { version = "0.23", optional = true, features = ["dangerous_configuration"] }
 webpki-roots = { version = "0.22", optional = true }
 rustls-pemfile = { version = "0.2", optional = true }
 

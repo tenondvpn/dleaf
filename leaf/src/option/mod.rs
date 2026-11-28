@@ -79,6 +79,32 @@ pub mod tun_stats {
     }
 }
 
+/// A boolean environment value: "1", "true", "yes", "on" (any case) are on; anything else, or unset, is off.
+pub(crate) fn parse_flag(v: Option<&str>) -> bool {
+    match v.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(s) => matches!(s.as_str(), "1" | "true" | "yes" | "on"),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::parse_flag;
+
+    #[test]
+    fn the_values_the_host_apps_set_are_understood() {
+        assert!(parse_flag(Some("1")));
+        assert!(parse_flag(Some("true")));
+        assert!(parse_flag(Some(" TRUE ")));
+        assert!(parse_flag(Some("yes")));
+        assert!(!parse_flag(Some("0")));
+        assert!(!parse_flag(Some("false")));
+        assert!(!parse_flag(Some("")));
+        assert!(!parse_flag(Some("2")));
+        assert!(!parse_flag(None));
+    }
+}
+
 // Gets an environment variable by a key and parses as type `T` or returns
 // the provided default value.
 fn get_env_var_or<T>(key: &str, default: T) -> T
@@ -106,8 +132,12 @@ lazy_static! {
     };
 
     /// Maximum number of TUN TCP connections dispatched at the same time.
+    ///
+    /// 64 was too small: a live-streaming app (Huya) opens dozens of connections within seconds, the 65th and later
+    /// were closed on the spot and the app reported "no network" (tun_tcp_rejected reached 824 in 30 s).  256 stays
+    /// well inside lwIP's TCP PCB pool (MEMP_NUM_TCP_PCB = 512 on iOS, see lwipopts.h).
     pub static ref TUN_TCP_CONCURRENCY: usize = {
-        get_env_var_or("TUN_TCP_CONCURRENCY", 64)
+        get_env_var_or("TUN_TCP_CONCURRENCY", 256)
     };
 
     /// DNS cache size in the built-in DNS client.
@@ -338,7 +368,9 @@ lazy_static! {
     /// When true, dleaf routes same-country destinations to PAC_DIRECT_TAG before
     /// config rules, bypassing VPN / p2pconnector outbounds.
     pub static ref PAC_MODE: bool = {
-        get_env_var_or("PAC_MODE", false)
+        // Every host app sets PAC_MODE=1 (iOS, macOS, Android, Windows); a plain bool parse only accepts
+        // "true"/"false", so "1" silently left the built-in PAC off.
+        parse_flag(env::var("PAC_MODE").ok().as_deref())
     };
 
     /// ISO country code for the client (e.g. CN, US). Required when PAC_MODE is on.
@@ -350,6 +382,76 @@ lazy_static! {
     pub static ref PAC_DIRECT_TAG: String = {
         get_env_var_or("PAC_DIRECT_TAG", "Direct".to_string())
     };
+}
+
+/// 内置 DNS 客户端是否改走本机 SOCKS5 入站（`DNS_VIA_SOCKS=127.0.0.1:1088`）。
+///
+/// 默认不设置：dns-server 的查询仍是本地网络上的明文 UDP，在被污染的网络里答案会被伪造。设置后，
+/// 每次查询改成 TCP DNS，经 leaf 自己的 SOCKS5 入站进入路由，由 `PORT-RANGE, 53-53, SS` 之类的规则
+/// 送进代理隧道。只有配置里确实有 SOCKS 入站的宿主才应该设置（iOS 的 LeafPlanner 写了 socks-port）。
+pub fn dns_via_socks() -> Option<std::net::SocketAddr> {
+    lazy_static! {
+        static ref V: Option<std::net::SocketAddr> = std::env::var("DNS_VIA_SOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+    }
+    *V
+}
+
+/// FLOW_LOG=1：把最近的连接（域名/IP、端口、走向、判定原因、耗时、字节）记进内存环形缓冲，宿主用
+/// `leaf::flow_log_drain()` 取走。默认关闭，关闭时数据路径上只多一次布尔判断。
+pub fn flow_log_on() -> bool {
+    lazy_static! {
+        static ref V: bool = parse_flag(std::env::var("FLOW_LOG").ok().as_deref());
+    }
+    *V
+}
+
+/// 环形缓冲最多保留多少条（默认 2000，每条约 150 字节）。
+pub fn flow_log_cap() -> usize {
+    lazy_static! {
+        static ref V: usize = std::env::var("FLOW_LOG_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
+    }
+    *V
+}
+
+/// 设置 DNS_DOT=1 后，DnsClient 对每个 dns-server 先直连 853 端口做 DoT（加密，不会被本地网络投毒），
+/// 成功就不进隧道；失败才退回 DNS_VIA_SOCKS 的隧道 TCP DNS（没设置则退回明文 UDP）。
+pub fn dns_dot() -> bool {
+    lazy_static! {
+        static ref V: bool = std::env::var("DNS_DOT").map(|v| v.trim() == "1").unwrap_or(false);
+    }
+    *V
+}
+
+/// DoT 的端口，默认 853。只有测试需要改它（本地假服务器绑不了 853）。
+pub fn dns_dot_port() -> u16 {
+    lazy_static! {
+        static ref V: u16 = std::env::var("DNS_DOT_PORT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(853);
+    }
+    *V
+}
+
+/// DoT 先发，这么多毫秒内还没有答案，隧道 TCP DNS 就并行加入（两路继续等，谁先成功用谁）。默认 300。
+/// 不再等所有 DoT 尝试超时（3 秒）才开始走隧道。
+pub fn dns_tunnel_delay_ms() -> u64 {
+    lazy_static! {
+        static ref V: u64 = std::env::var("DNS_TUNNEL_DELAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300);
+    }
+    *V
+}
+
+/// DNS_TUNNEL_EXTRA（逗号分隔的 IPv4）：DoT 对 dns-server 全部失败后，隧道 TCP DNS 在 dns-server 之外额外询问的服务器。
+pub fn dns_tunnel_extra() -> Vec<std::net::SocketAddr> {
+    lazy_static! {
+        static ref V: Vec<std::net::SocketAddr> = std::env::var("DNS_TUNNEL_EXTRA")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|v| v.trim().parse::<std::net::IpAddr>().ok())
+            .map(|ip| std::net::SocketAddr::new(ip, 53))
+            .collect();
+    }
+    V.clone()
 }
 
 pub fn outbound_binds() -> Vec<crate::proxy::OutboundBind> {

@@ -9,6 +9,8 @@ use futures::future::select_ok;
 use log::*;
 use lru::LruCache;
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::Mutex as TokioMutex;
 use tokio::time::timeout;
 use trust_dns_proto::{
@@ -21,10 +23,13 @@ use trust_dns_proto::{
 use crate::{option, proxy::UdpConnector};
 
 #[derive(Clone, Debug)]
-struct CacheEntry {
+pub struct CacheEntry {
     pub ips: Vec<IpAddr>,
     // The deadline this entry should be considered expired.
     pub deadline: Instant,
+    /// Where the answer came from: "udp" (plain), "tunnel" (TCP DNS over the SOCKS inbound), "dot" or "static".
+    /// Only used for the flow log.
+    pub how: &'static str,
 }
 
 pub struct DnsClient {
@@ -46,9 +51,13 @@ impl DnsClient {
     }
 
     fn load_servers(dns: &crate::config::Dns) -> Result<Vec<SocketAddr>> {
+        Self::load_servers_with_port(dns, 53)
+    }
+
+    fn load_servers_with_port(dns: &crate::config::Dns, port: u16) -> Result<Vec<SocketAddr>> {
         let mut servers = Vec::new();
         for server in dns.servers.iter() {
-            servers.push(SocketAddr::new(server.parse::<IpAddr>()?, 53));
+            servers.push(SocketAddr::new(server.parse::<IpAddr>()?, port));
         }
         if servers.is_empty() {
             return Err(anyhow!("no dns servers"));
@@ -75,12 +84,20 @@ impl DnsClient {
     }
 
     pub fn new(dns: &protobuf::SingularPtrField<crate::config::Dns>) -> Result<Self> {
+        Self::new_with_port(dns, 53)
+    }
+
+    /// Same as [`DnsClient::new`] but with a non-standard DNS port; only tests need it (production is port 53).
+    pub fn new_with_port(
+        dns: &protobuf::SingularPtrField<crate::config::Dns>,
+        port: u16,
+    ) -> Result<Self> {
         let dns = if let Some(dns) = dns.as_ref() {
             dns
         } else {
             return Err(anyhow!("empty dns config"));
         };
-        let servers = Self::load_servers(dns)?;
+        let servers = Self::load_servers_with_port(dns, port)?;
         let hosts = Self::load_hosts(dns);
         let ipv4_cache = Arc::new(TokioMutex::new(LruCache::<String, CacheEntry>::new(
             *option::DNS_CACHE_SIZE,
@@ -172,12 +189,323 @@ impl DnsClient {
         }
     }
 
+    /// Sends one DNS query as TCP DNS (RFC 1035 4.2.2: 2-byte length prefix) to `server` through
+    /// leaf's own local SOCKS5 inbound at `socks`, and returns the raw response message.
+    ///
+    /// Why: a plain UDP query leaves the device on the local network, in the clear, and in censored
+    /// networks the answer is often forged (resolving www.wikipedia.org returned Facebook/Twitter
+    /// addresses).  Going through the SOCKS inbound makes it an ordinary session inside leaf, so the
+    /// routing rules (`PORT-RANGE, 53-53, SS` first) send it through the proxy tunnel.  The
+    /// destination is an IP address, so routing never needs to resolve a name again for it.
+    pub async fn query_via_socks(
+        socks: &SocketAddr,
+        request: &[u8],
+        server: &SocketAddr,
+    ) -> Result<Vec<u8>> {
+        let ip = match server.ip() {
+            IpAddr::V4(ip) => ip,
+            IpAddr::V6(_) => return Err(anyhow!("dns via socks: IPv6 server not supported")),
+        };
+        if request.len() > u16::MAX as usize {
+            return Err(anyhow!("dns query too large for TCP framing"));
+        }
+        let mut stream = TcpStream::connect(socks).await?;
+        stream.set_nodelay(true).ok();
+
+        // SOCKS5, no authentication.
+        stream.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut greet = [0u8; 2];
+        stream.read_exact(&mut greet).await?;
+        if greet[0] != 0x05 || greet[1] != 0x00 {
+            return Err(anyhow!("dns via socks: method rejected {:?}", greet));
+        }
+        // CONNECT to the DNS server, IPv4 address type.
+        let mut req = Vec::with_capacity(10);
+        req.extend_from_slice(&[0x05, 0x01, 0x00, 0x01]);
+        req.extend_from_slice(&ip.octets());
+        req.extend_from_slice(&server.port().to_be_bytes());
+        stream.write_all(&req).await?;
+        let mut rep = [0u8; 4];
+        stream.read_exact(&mut rep).await?;
+        if rep[0] != 0x05 || rep[1] != 0x00 {
+            return Err(anyhow!("dns via socks: connect refused, reply {:?}", rep));
+        }
+        // Skip the bound address in the reply (length depends on the address type).
+        let skip = match rep[3] {
+            0x01 => 4 + 2,
+            0x04 => 16 + 2,
+            0x03 => {
+                let mut l = [0u8; 1];
+                stream.read_exact(&mut l).await?;
+                l[0] as usize + 2
+            }
+            t => return Err(anyhow!("dns via socks: bad address type {}", t)),
+        };
+        let mut sink = vec![0u8; skip];
+        stream.read_exact(&mut sink).await?;
+
+        // TCP DNS: 2-byte length, then the message.
+        let mut framed = Vec::with_capacity(request.len() + 2);
+        framed.extend_from_slice(&(request.len() as u16).to_be_bytes());
+        framed.extend_from_slice(request);
+        stream.write_all(&framed).await?;
+        let mut len = [0u8; 2];
+        stream.read_exact(&mut len).await?;
+        let n = u16::from_be_bytes(len) as usize;
+        if n < 12 {
+            return Err(anyhow!("dns via socks: response too short ({} bytes)", n));
+        }
+        let mut resp = vec![0u8; n];
+        stream.read_exact(&mut resp).await?;
+        Ok(resp)
+    }
+
+    /// Parses one DNS response into a cache entry.  Shared by the UDP path and the SOCKS/TCP path.
+    /// Every failure is an `Err` with the same text the UDP path always used.
+    pub fn parse_response(
+        buf: &[u8],
+        host: &str,
+        server: &SocketAddr,
+        start: tokio::time::Instant,
+    ) -> Result<CacheEntry> {
+        let resp = match Message::from_vec(buf) {
+            Ok(resp) => resp,
+            Err(err) => return Err(anyhow!("parse message failed: {:?}", err)),
+        };
+        if resp.response_code() != ResponseCode::NoError {
+            return Err(anyhow!("response error {}", resp.response_code()));
+        }
+        let mut ips = Vec::new();
+        for ans in resp.answers() {
+            // TODO checks?
+            match ans.rdata() {
+                RData::A(ip) => {
+                    ips.push(IpAddr::V4(ip.to_owned()));
+                }
+                RData::AAAA(ip) => {
+                    ips.push(IpAddr::V6(ip.to_owned()));
+                }
+                _ => (),
+            }
+        }
+        if ips.is_empty() {
+            // response with 0 records
+            return Err(anyhow!("no records"));
+        }
+        let elapsed = tokio::time::Instant::now().duration_since(start);
+        let ttl = resp.answers().iter().next().unwrap().ttl();
+        debug!(
+            "return {} ips (ttl {}) for {} from {} in {}ms",
+            ips.len(),
+            ttl,
+            host,
+            server,
+            elapsed.as_millis(),
+        );
+        let deadline = match Instant::now().checked_add(Duration::from_secs(ttl.into())) {
+            Some(d) => d,
+            None => return Err(anyhow!("invalid ttl")),
+        };
+        let entry = CacheEntry { ips, deadline, how: "udp" };
+        trace!("ips for {}:\n{:#?}", host, &entry);
+        Ok(entry)
+    }
+
+    /// The same retry loop as the UDP path, but every attempt goes through [`query_via_socks`].
+    async fn query_task_via_socks(
+        &self,
+        socks: &SocketAddr,
+        request: Vec<u8>,
+        host: &str,
+        server: &SocketAddr,
+    ) -> Result<CacheEntry> {
+        let mut last_err = None;
+        for _i in 0..*option::MAX_DNS_RETRIES {
+            debug!("looking up host {} on {} via socks {}", host, server, socks);
+            let start = tokio::time::Instant::now();
+            match timeout(
+                Duration::from_secs(*option::DNS_TIMEOUT),
+                Self::query_via_socks(socks, &request, server),
+            )
+            .await
+            {
+                Ok(Ok(buf)) => match Self::parse_response(&buf, host, server, start) {
+                    Ok(mut entry) => {
+                        entry.how = "tunnel";
+                        return Ok(entry);
+                    }
+                    Err(e) => {
+                        // broken / error / empty response, no retry (same as the UDP path)
+                        last_err = Some(e);
+                        break;
+                    }
+                },
+                Ok(Err(e)) => {
+                    last_err = Some(anyhow!("dns via socks failed: {}", e));
+                    // connect / handshake / io error, retry
+                }
+                Err(e) => {
+                    last_err = Some(anyhow!("recv timeout: {}", e));
+                    // timeout, retry
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("all lookup attempts failed")))
+    }
+
+    /// One DNS query over TLS (RFC 7858) straight to `server`:853, not through the tunnel.
+    ///
+    /// The certificate is NOT verified: most public resolvers have no IP SAN, and this is the same
+    /// availability-style check the app's own DoT probe does.  An on-path box can therefore still
+    /// block or MITM it, but plain-UDP forgery (the poisoning seen in practice) cannot happen.
+    #[cfg(feature = "rustls-tls")]
+    pub async fn query_dot(request: &[u8], server: &SocketAddr) -> Result<Vec<u8>> {
+        Self::query_dot_on(request, SocketAddr::new(server.ip(), option::dns_dot_port())).await
+    }
+
+    /// [`query_dot`] against an explicit address (the port is not forced to 853); tests use a local port.
+    #[cfg(feature = "rustls-tls")]
+    pub async fn query_dot_on(request: &[u8], target: SocketAddr) -> Result<Vec<u8>> {
+        use tokio_rustls::rustls::{
+            client::{ServerCertVerified, ServerCertVerifier},
+            Certificate, ClientConfig, ServerName,
+        };
+        struct NoVerify;
+        impl ServerCertVerifier for NoVerify {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &Certificate,
+                _intermediates: &[Certificate],
+                _server_name: &ServerName,
+                _scts: &mut dyn Iterator<Item = &[u8]>,
+                _ocsp_response: &[u8],
+                _now: std::time::SystemTime,
+            ) -> std::result::Result<ServerCertVerified, tokio_rustls::rustls::Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+        }
+        if request.len() > u16::MAX as usize {
+            return Err(anyhow!("dns query too large for TCP framing"));
+        }
+        let cfg = ClientConfig::builder()
+            .with_safe_defaults()
+            .with_custom_certificate_verifier(Arc::new(NoVerify))
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        // leaf's own outbound dial: protect() on Android, OUTBOUND_INTERFACE binding on Windows/macOS, so this
+        // connection really leaves on the physical network instead of looping back into the TUN.
+        let (tcp, _) = crate::proxy::tcp_dial_task(target).await?;
+        let sni = ServerName::try_from("dns.invalid").map_err(|e| anyhow!("sni: {}", e))?;
+        let mut tls = connector.connect(sni, tcp).await?;
+        let mut framed = Vec::with_capacity(request.len() + 2);
+        framed.extend_from_slice(&(request.len() as u16).to_be_bytes());
+        framed.extend_from_slice(request);
+        tls.write_all(&framed).await?;
+        let mut len = [0u8; 2];
+        tls.read_exact(&mut len).await?;
+        let n = u16::from_be_bytes(len) as usize;
+        if n < 12 {
+            return Err(anyhow!("dot: response too short ({} bytes)", n));
+        }
+        let mut resp = vec![0u8; n];
+        tls.read_exact(&mut resp).await?;
+        Ok(resp)
+    }
+
+    /// DoT to one server (see [`query_dot`]).  A server whose DoT failed is not retried over DoT for 60 s, so a
+    /// network that blocks 853 costs one short timeout per server, not one per lookup.
+    #[cfg(feature = "rustls-tls")]
+    async fn try_dot(&self, request: &[u8], host: &str, server: &SocketAddr) -> Result<CacheEntry> {
+        use std::collections::HashMap as Map;
+        use std::sync::Mutex;
+        lazy_static::lazy_static! {
+            static ref DOT_FAILED: Mutex<Map<SocketAddr, Instant>> = Mutex::new(Map::new());
+        }
+        if let Some(t) = DOT_FAILED.lock().unwrap().get(server) {
+            if t.elapsed() < Duration::from_secs(60) {
+                return Err(anyhow!("dot {} recently failed", server));
+            }
+        }
+        let start = tokio::time::Instant::now();
+        let err = match timeout(Duration::from_secs(3), Self::query_dot(request, server)).await {
+            Ok(Ok(buf)) => match Self::parse_response(&buf, host, server, start) {
+                Ok(mut entry) => {
+                    DOT_FAILED.lock().unwrap().remove(server);
+                    entry.how = "dot";
+                    return Ok(entry);
+                }
+                Err(e) => e,
+            },
+            Ok(Err(e)) => e,
+            Err(_) => anyhow!("dot {} timed out", server),
+        };
+        debug!("dot {} for {} failed: {}", server, host, err);
+        DOT_FAILED.lock().unwrap().insert(*server, Instant::now());
+        Err(err)
+    }
+
+    /// One lookup for one record type.
+    ///
+    /// With DNS_DOT the DoT attempts to every `dns-server` start at once and the first answer wins.  When nothing has
+    /// answered after `DNS_TUNNEL_DELAY_MS` (default 300 ms) the tunnel TCP DNS (dns-server + DNS_TUNNEL_EXTRA, over the
+    /// SOCKS inbound, see [`query_via_socks`]) joins IN PARALLEL: both keep running and whichever succeeds first is used.
+    /// A network that silently drops 853 therefore costs ~300 ms instead of the 3 s DoT time-out, and when DoT works the
+    /// tunnel is never touched.  Without DNS_DOT: the original behaviour.
+    async fn resolve_one(&self, msg_buf: Vec<u8>, host: &str) -> Result<CacheEntry> {
+        let started = Instant::now();
+        let r = self.resolve_one_inner(msg_buf, host).await;
+        let how = match &r {
+            Ok(e) => e.how,
+            Err(_) => "fail",
+        };
+        super::flow_log::note_dns(host, started.elapsed().as_millis() as u64, how);
+        r
+    }
+
+    async fn resolve_one_inner(&self, msg_buf: Vec<u8>, host: &str) -> Result<CacheEntry> {
+        #[cfg(feature = "rustls-tls")]
+        if option::dns_dot() {
+            let mut all = self.servers.clone();
+            for e in option::dns_tunnel_extra() {
+                if !all.contains(&e) {
+                    all.push(e);
+                }
+            }
+            // Stage 1: DoT.  Stage 2: the tunnel, started after the head start.  Both futures are polled together
+            // by select_ok; a failed one is dropped and the others carry on.
+            let dot = self.servers.iter().map(|s| {
+                Box::pin(self.try_dot(&msg_buf, host, s))
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = Result<CacheEntry>> + Send + '_>>
+            });
+            let delay = Duration::from_millis(option::dns_tunnel_delay_ms());
+            let tunnel = all.iter().map(|s| {
+                let request = msg_buf.clone();
+                let server = *s;
+                Box::pin(async move {
+                    tokio::time::sleep(delay).await;
+                    self.query_task(request, host, &server).await
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = Result<CacheEntry>> + Send + '_>>
+            });
+            let tasks: Vec<_> = dot.chain(tunnel).collect();
+            return select_ok(tasks).await.map(|(entry, _)| entry);
+        }
+        let tasks: Vec<_> = self
+            .servers
+            .iter()
+            .map(|s| Box::pin(self.query_task(msg_buf.clone(), host, s)))
+            .collect();
+        select_ok(tasks).await.map(|(entry, _)| entry)
+    }
+
     async fn query_task(
         &self,
         request: Vec<u8>,
         host: &str,
         server: &SocketAddr,
     ) -> Result<CacheEntry> {
+        if let Some(socks) = option::dns_via_socks() {
+            return self.query_task_via_socks(&socks, request, host, server).await;
+        }
         let socket = self.new_udp_socket(server).await?;
         let mut last_err = None;
         for _i in 0..*option::MAX_DNS_RETRIES {
@@ -194,64 +522,13 @@ impl DnsClient {
                     {
                         Ok(res) => match res {
                             Ok((n, _)) => {
-                                let resp = match Message::from_vec(&buf[..n]) {
-                                    Ok(resp) => resp,
-                                    Err(err) => {
-                                        last_err = Some(anyhow!("parse message failed: {:?}", err));
-                                        // broken response, no retry
+                                match Self::parse_response(&buf[..n], host, server, start) {
+                                    Ok(entry) => return Ok(entry),
+                                    Err(e) => {
+                                        // broken / error / empty response, no retry
+                                        last_err = Some(e);
                                         break;
                                     }
-                                };
-                                if resp.response_code() != ResponseCode::NoError {
-                                    last_err =
-                                        Some(anyhow!("response error {}", resp.response_code()));
-                                    // error response, no retry
-                                    //
-                                    // TODO Needs more careful investigations, I'm not quite sure about
-                                    // this.
-                                    break;
-                                }
-                                let mut ips = Vec::new();
-                                for ans in resp.answers() {
-                                    // TODO checks?
-                                    match ans.rdata() {
-                                        RData::A(ip) => {
-                                            ips.push(IpAddr::V4(ip.to_owned()));
-                                        }
-                                        RData::AAAA(ip) => {
-                                            ips.push(IpAddr::V6(ip.to_owned()));
-                                        }
-                                        _ => (),
-                                    }
-                                }
-                                if !ips.is_empty() {
-                                    let elapsed = tokio::time::Instant::now().duration_since(start);
-                                    let ttl = resp.answers().iter().next().unwrap().ttl();
-                                    debug!(
-                                        "return {} ips (ttl {}) for {} from {} in {}ms",
-                                        ips.len(),
-                                        ttl,
-                                        host,
-                                        server,
-                                        elapsed.as_millis(),
-                                    );
-                                    let deadline = if let Some(d) =
-                                        Instant::now().checked_add(Duration::from_secs(ttl.into()))
-                                    {
-                                        d
-                                    } else {
-                                        last_err = Some(anyhow!("invalid ttl"));
-                                        break;
-                                    };
-                                    let entry = CacheEntry { ips, deadline };
-                                    trace!("ips for {}:\n{:#?}", host, &entry);
-                                    return Ok(entry);
-                                } else {
-                                    // response with 0 records
-                                    //
-                                    // TODO Not sure how to due with this.
-                                    last_err = Some(anyhow!("no records"));
-                                    break;
                                 }
                             }
                             Err(err) => {
@@ -320,7 +597,7 @@ impl DnsClient {
         futures::future::join_all(tasks).await
     }
 
-    fn new_query(name: Name, ty: RecordType) -> Message {
+    pub fn new_query(name: Name, ty: RecordType) -> Message {
         let mut msg = Message::new();
         msg.add_query(Query::query(name, ty));
         let mut rng = StdRng::from_entropy();
@@ -453,6 +730,7 @@ impl DnsClient {
                             CacheEntry {
                                 ips: ips.clone(),
                                 deadline,
+                                how: "static",
                             },
                         )
                         .await;
@@ -475,7 +753,9 @@ impl DnsClient {
             Err(e) => return Err(anyhow!("invalid domain name [{}]: {}", host, e)),
         };
 
-        let mut query_tasks = Vec::new();
+        let mut query_tasks: Vec<
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<CacheEntry>> + Send + '_>>,
+        > = Vec::new();
 
         // TODO reduce boilerplates
         match (*crate::option::ENABLE_IPV6, *crate::option::PREFER_IPV6) {
@@ -485,26 +765,14 @@ impl DnsClient {
                     Ok(b) => b,
                     Err(e) => return Err(anyhow!("encode message to buffer failed: {}", e)),
                 };
-                let mut tasks = Vec::new();
-                for server in &self.servers {
-                    let t = self.query_task(msg_buf.clone(), host, server);
-                    tasks.push(Box::pin(t));
-                }
-                let query_task = select_ok(tasks.into_iter());
-                query_tasks.push(query_task);
+                query_tasks.push(Box::pin(self.resolve_one(msg_buf.clone(), host)));
 
                 let msg = Self::new_query(name.clone(), RecordType::A);
                 let msg_buf = match msg.to_vec() {
                     Ok(b) => b,
                     Err(e) => return Err(anyhow!("encode message to buffer failed: {}", e)),
                 };
-                let mut tasks = Vec::new();
-                for server in &self.servers {
-                    let t = self.query_task(msg_buf.clone(), host, server);
-                    tasks.push(Box::pin(t));
-                }
-                let query_task = select_ok(tasks.into_iter());
-                query_tasks.push(query_task);
+                query_tasks.push(Box::pin(self.resolve_one(msg_buf.clone(), host)));
             }
             (true, false) => {
                 let msg = Self::new_query(name.clone(), RecordType::A);
@@ -512,26 +780,14 @@ impl DnsClient {
                     Ok(b) => b,
                     Err(e) => return Err(anyhow!("encode message to buffer failed: {}", e)),
                 };
-                let mut tasks = Vec::new();
-                for server in &self.servers {
-                    let t = self.query_task(msg_buf.clone(), host, server);
-                    tasks.push(Box::pin(t));
-                }
-                let query_task = select_ok(tasks.into_iter());
-                query_tasks.push(query_task);
+                query_tasks.push(Box::pin(self.resolve_one(msg_buf.clone(), host)));
 
                 let msg = Self::new_query(name.clone(), RecordType::AAAA);
                 let msg_buf = match msg.to_vec() {
                     Ok(b) => b,
                     Err(e) => return Err(anyhow!("encode message to buffer failed: {}", e)),
                 };
-                let mut tasks = Vec::new();
-                for server in &self.servers {
-                    let t = self.query_task(msg_buf.clone(), host, server);
-                    tasks.push(Box::pin(t));
-                }
-                let query_task = select_ok(tasks.into_iter());
-                query_tasks.push(query_task);
+                query_tasks.push(Box::pin(self.resolve_one(msg_buf.clone(), host)));
             }
             _ => {
                 let msg = Self::new_query(name.clone(), RecordType::A);
@@ -539,13 +795,7 @@ impl DnsClient {
                     Ok(b) => b,
                     Err(e) => return Err(anyhow!("encode message to buffer failed: {}", e)),
                 };
-                let mut tasks = Vec::new();
-                for server in &self.servers {
-                    let t = self.query_task(msg_buf.clone(), host, server);
-                    tasks.push(Box::pin(t));
-                }
-                let query_task = select_ok(tasks.into_iter());
-                query_tasks.push(query_task);
+                query_tasks.push(Box::pin(self.resolve_one(msg_buf.clone(), host)));
             }
         }
 
@@ -555,8 +805,8 @@ impl DnsClient {
         for v in futures::future::join_all(query_tasks).await {
             match v {
                 Ok(mut v) => {
-                    self.cache_insert(host, v.0.clone()).await;
-                    ips.append(&mut v.0.ips);
+                    self.cache_insert(host, v.clone()).await;
+                    ips.append(&mut v.ips);
                 }
                 Err(e) => {
                     trace!(

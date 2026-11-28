@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 pub mod dispatcher;
+pub mod flow_log;
 pub mod dns_client;
 pub mod inbound;
 pub mod logger;

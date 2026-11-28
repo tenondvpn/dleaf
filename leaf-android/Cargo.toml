@@ -10,8 +10,11 @@ path = "src/lib.rs"
 crate-type = ["cdylib"]
 
 [features]
+# Android 必须用 ring + rustls：default-openssl 在这里不会把 OpenSSL 链进 .so，
+# 运行时 dlopen 会报 cannot locate symbol "EVP_CIPHER_CTX_new"。
+# 所以默认走 ring，`make android` 不带参数也得到可加载的库。
 default = [
-    "leaf/default-openssl",
+    "leaf/default-ring",
 ]
 
 default-ring = [
