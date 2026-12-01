@@ -36,6 +36,26 @@ pub mod tun_stats {
 
     const SLOW_MS: u64 = 100;
 
+    /// TUN inbound 一个任务连续发送失败多少次才放弃（单次失败只计数并丢掉这个包）。
+    pub const MAX_CONSECUTIVE_SEND_FAIL: u32 = 50;
+    pub static SEND_FAIL_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+    static EXIT_REASON: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    /// 记录 TUN inbound 为什么结束（哪个任务、什么错误）。只保留第一次，后面的是连带结束。
+    pub fn set_exit_reason(reason: String) {
+        if let Ok(mut g) = EXIT_REASON.lock() {
+            if g.is_empty() {
+                *g = reason;
+            }
+        }
+    }
+
+    /// 取走并清空上一次的退出原因（没有则为空串）。
+    pub fn take_exit_reason() -> String {
+        EXIT_REASON.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+    }
+
     pub fn note_in_send(ms: u64) {
         IN_SEND_MAX_MS.fetch_max(ms, Relaxed);
         if ms > SLOW_MS {
@@ -56,7 +76,7 @@ pub mod tun_stats {
                 "{{\"pkt_in\":{},\"bytes_in\":{},\"pkt_out\":{},\"bytes_out\":{},",
                 "\"in_send_max_ms\":{},\"in_send_slow\":{},\"out_send_max_ms\":{},\"out_send_slow\":{},",
                 "\"tcp_acc\":{},\"tcp_act\":{},\"udp_up\":{},\"udp_down\":{},",
-                "\"dns\":{},\"dns_fake\":{},\"dns_err\":{},\"dns_max_ms\":{},\"udp_drop443\":{}}}"
+                "\"dns\":{},\"dns_fake\":{},\"dns_err\":{},\"dns_max_ms\":{},\"udp_drop443\":{},\"send_fail\":{}}}"
             ),
             PKT_IN.load(Relaxed),
             BYTES_IN.load(Relaxed),
@@ -75,6 +95,7 @@ pub mod tun_stats {
             DNS_ERR.load(Relaxed),
             DNS_MAX_MS.swap(0, Relaxed),
             UDP_DROP443.load(Relaxed),
+            SEND_FAIL_TOTAL.load(Relaxed),
         )
     }
 }
