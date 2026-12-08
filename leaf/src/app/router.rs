@@ -704,6 +704,15 @@ impl Router {
                     Vec::new()
                 }
             };
+            // A public domain that resolves to a private/loopback/link-local address is a poisoned answer (Iran
+            // returns 10.10.34.x for blocked sites).  Matching it would hit the LAN "IP-CIDR ..., Direct" rules and
+            // send the site around the tunnel, straight into the block.  Real LAN names (single label, .local, .lan,
+            // .home, .internal) keep the old behaviour.
+            let ips: Vec<IpAddr> = if Self::is_public_looking_name(domain) {
+                ips.into_iter().filter(|ip| !Self::is_private_ip(ip)).collect()
+            } else {
+                ips
+            };
             if !ips.is_empty() {
                 let mut new_sess = sess.clone();
                 new_sess.destination = SocksAddr::from((ips[0], sess.destination.port()));
@@ -755,6 +764,23 @@ impl Router {
             && ips
                 .iter()
                 .all(|ip| !Self::is_fake(ip) && ip_in_country(reader, *ip, &self.pac_local_country))
+    }
+
+    fn is_private_ip(ip: &IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        }
+    }
+
+    fn is_public_looking_name(domain: &str) -> bool {
+        let d = domain.trim_end_matches('.').to_ascii_lowercase();
+        if !d.contains('.') {
+            return false;
+        }
+        !["local", "lan", "home", "internal", "localdomain", "home.arpa"]
+            .iter()
+            .any(|s| d == *s || d.ends_with(&format!(".{}", s)))
     }
 
     fn is_fake(ip: &IpAddr) -> bool {
