@@ -457,3 +457,24 @@ mod connector {
         }
     }
 }
+
+/// Sets the user_id (40-char hex address) embedded into init_info field 30 for P2PC push/ACK.
+#[no_mangle]
+pub extern "C" fn leaf_set_control_user_id(uid: *const c_char) {
+    if uid.is_null() {
+        return;
+    }
+    if let Ok(s) = unsafe { std::ffi::CStr::from_ptr(uid) }.to_str() {
+        leaf::common::control_tag::set_user_id(s.to_string());
+    }
+}
+
+/// Pops the oldest in-band P2PC control JSON payload captured by dleaf, or NULL if empty.
+/// Release the result with `free_status`.
+#[no_mangle]
+pub extern "C" fn leaf_pop_control_event() -> *mut c_char {
+    match leaf::common::control_tag::pop_event() {
+        Some(s) => into_c_string(s),
+        None => std::ptr::null_mut(),
+    }
+}

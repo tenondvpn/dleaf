@@ -131,6 +131,9 @@ impl TcpOutboundHandler for Handler {
             pk_str =
                 hex::decode(common::sync_valid_routes::GetClientPk()).expect("Decoding failed");
         }
+        if let Some(ack_field) = common::control_tag::take_init_info_ack_field() {
+            pk_str.extend_from_slice(&ack_field);
+        }
 
         let ex_hash = common::sync_valid_routes::GetResponseHash(address.clone());
         if (ex_hash.eq("")) {

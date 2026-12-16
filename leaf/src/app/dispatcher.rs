@@ -246,6 +246,10 @@ impl Dispatcher {
                         .stat_stream(rhs, sess.clone());
                 }
 
+                if !h.tag().eq_ignore_ascii_case("direct") {
+                    rhs = Box::new(common::control_tag::ControlTagStream::new(rhs));
+                }
+
                 match common::io::copy_buf_bidirectional_with_timeout(
                     &mut lhs,
                     &mut rhs,
