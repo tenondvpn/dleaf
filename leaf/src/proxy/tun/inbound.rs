@@ -561,6 +561,8 @@ pub fn new(
             let mut pkt_count: u64 = 0;
             let mut byte_count: u64 = 0;
             let mut last_report = Instant::now();
+            let mut fails: u32 = 0;
+            let mut end = String::from("stack->tun: stream ended (None)");
             while let Some(pkt) = stack_stream.next().await {
                 if let Ok(pkt) = pkt {
                     pkt_count += 1;
@@ -571,12 +573,23 @@ pub fn new(
                         .fetch_add(pkt_len as u64, std::sync::atomic::Ordering::Relaxed);
                     let send_at = Instant::now();
                     if let Err(e) = tun_sink.send(pkt).await {
+                        fails += 1;
+                        option::tun_stats::SEND_FAIL_TOTAL
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         warn!(
-                            "[LEAF-PERF][TUN] stack->tun send failed after {} bytes pkt: {}",
-                            pkt_len, e
+                            "[LEAF-PERF][TUN] stack->tun send failed ({} in a row) after {} bytes pkt: {}",
+                            fails, pkt_len, e
                         );
-                        break;
+                        if fails >= option::tun_stats::MAX_CONSECUTIVE_SEND_FAIL {
+                            end = format!(
+                                "stack->tun: {} consecutive send failures, last: {}",
+                                fails, e
+                            );
+                            break;
+                        }
+                        continue;
                     }
+                    fails = 0;
                     option::tun_stats::note_out_send(send_at.elapsed().as_millis() as u64);
                     if last_report.elapsed() >= Duration::from_secs(2) {
                         trace!(
@@ -589,6 +602,7 @@ pub fn new(
                     }
                 }
             }
+            option::tun_stats::set_exit_reason(end);
         }));
 
         // Reads packet from TUN and sends to stack.
@@ -596,6 +610,8 @@ pub fn new(
             let mut pkt_count: u64 = 0;
             let mut byte_count: u64 = 0;
             let mut last_report = Instant::now();
+            let mut fails: u32 = 0;
+            let mut end = String::from("tun->stack: utun stream ended (None)");
             while let Some(pkt) = tun_stream.next().await {
                 if let Ok(pkt) = pkt {
                     pkt_count += 1;
@@ -606,12 +622,23 @@ pub fn new(
                         .fetch_add(pkt_len as u64, std::sync::atomic::Ordering::Relaxed);
                     let send_at = Instant::now();
                     if let Err(e) = stack_sink.send(pkt).await {
+                        fails += 1;
+                        option::tun_stats::SEND_FAIL_TOTAL
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         warn!(
-                            "[LEAF-PERF][TUN] tun->stack send failed after {} bytes pkt: {}",
-                            pkt_len, e
+                            "[LEAF-PERF][TUN] tun->stack send failed ({} in a row) after {} bytes pkt: {}",
+                            fails, pkt_len, e
                         );
-                        break;
+                        if fails >= option::tun_stats::MAX_CONSECUTIVE_SEND_FAIL {
+                            end = format!(
+                                "tun->stack: {} consecutive send failures, last: {}",
+                                fails, e
+                            );
+                            break;
+                        }
+                        continue;
                     }
+                    fails = 0;
                     option::tun_stats::note_in_send(send_at.elapsed().as_millis() as u64);
                     if last_report.elapsed() >= Duration::from_secs(2) {
                         trace!(
@@ -624,6 +651,7 @@ pub fn new(
                     }
                 }
             }
+            option::tun_stats::set_exit_reason(end);
         }));
 
         // Extracts TCP connections from stack and sends them to the dispatcher.
@@ -674,12 +702,14 @@ pub fn new(
                         .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 });
             }
+            option::tun_stats::set_exit_reason("tcp listener: stream ended (None)".to_string());
         }));
 
         // Receive and send UDP packets between netstack and NAT manager. The NAT
         // manager would maintain UDP sessions and send them to the dispatcher.
         futs.push(Box::pin(async move {
             handle_inbound_datagram(udp_socket, inbound_tag, nat_manager, fakedns.clone()).await;
+            option::tun_stats::set_exit_reason("udp datagram handler: returned".to_string());
         }));
 
         trace!("[LEAF-PERF][TUN] start tun inbound");

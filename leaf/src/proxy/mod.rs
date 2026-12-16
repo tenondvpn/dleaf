@@ -550,7 +550,7 @@ fn apply_socket_opts<S: AsRawSocket>(socket: &S) -> io::Result<()> {
 }
 
 // A single TCP dial.
-async fn tcp_dial_task(dial_addr: SocketAddr) -> io::Result<(AnyStream, SocketAddr)> {
+pub(crate) async fn tcp_dial_task(dial_addr: SocketAddr) -> io::Result<(AnyStream, SocketAddr)> {
     let dial_start = Instant::now();
     let socket = match dial_addr {
         SocketAddr::V4(..) => TcpSocket::new_v4()?,

@@ -29,6 +29,8 @@ enum ReadState {
 enum WriteState {
     WaitingSalt,
     PendingSalt(usize, usize),
+    /// A prefix and the salt are buffered; the first chunk is sealed and everything goes out in one write.
+    WaitingFirstChunk,
     WaitingChunk,
     PendingChunk(usize, (usize, usize)),
 }
@@ -44,6 +46,8 @@ pub struct ShadowedStream<T> {
     read_state: ReadState,
     write_state: WriteState,
     read_pos: usize,
+    /// Bytes that must leave BEFORE the salt, in the same write (the custom handshake header).
+    prefix: Option<Vec<u8>>,
 }
 
 impl<T> ShadowedStream<T> {
@@ -70,7 +74,17 @@ impl<T> ShadowedStream<T> {
             read_state: ReadState::WaitingSalt,
             write_state: WriteState::WaitingSalt,
             read_pos: 0,
+            prefix: None,
         })
+    }
+
+    /// Bytes to send in front of the salt, in the SAME write as the salt and the first data chunk.
+    ///
+    /// Written on its own, a prefix leaves as a lone small TCP segment (and with Nagle on, the salt and the data wait
+    /// for its ACK), so its fixed length shows on the wire.  Merged, the first segment is prefix + salt + data and its
+    /// length is set by the data.  Must be called before the first write.
+    pub fn set_prefix(&mut self, prefix: Vec<u8>) {
+        self.prefix = Some(prefix);
     }
 }
 
@@ -248,8 +262,41 @@ where
 
                     self.enc.replace(enc);
 
-                    // ready to write salt
-                    self.write_state = WriteState::PendingSalt(salt_size, 0);
+                    if let Some(prefix) = self.prefix.take() {
+                        // [prefix][salt] ... and the first chunk is appended below, all sent by one write.
+                        let salt = self.write_buf.split_to(salt_size);
+                        self.write_buf.clear();
+                        self.write_buf.extend_from_slice(&prefix);
+                        self.write_buf.extend_from_slice(&salt);
+                        self.write_state = WriteState::WaitingFirstChunk;
+                    } else {
+                        // ready to write salt
+                        self.write_state = WriteState::PendingSalt(salt_size, 0);
+                    }
+                }
+                WriteState::WaitingFirstChunk => {
+                    // Seal the first chunk after the prefix and the salt that are already in write_buf, then write
+                    // everything in one go (PendingChunk writes write_buf from the start).
+                    let me = &mut *self;
+                    let consume_len = min(buf.len(), 0x3fff);
+                    let enc = me.enc.as_mut().expect("uninitialized cipher");
+
+                    let head_len = me.write_buf.len();
+                    let piece1_size = 2 + me.cipher.tag_len();
+                    let mut len_piece = BytesMut::with_capacity(piece1_size);
+                    len_piece.resize(2, 0);
+                    BigEndian::write_u16(&mut len_piece[..2], consume_len as u16);
+                    enc.encrypt(&mut len_piece).map_err(|_| crypto_err())?;
+
+                    let mut data_piece = BytesMut::with_capacity(consume_len + me.cipher.tag_len());
+                    data_piece.put_slice(&buf[..consume_len]);
+                    enc.encrypt(&mut data_piece).map_err(|_| crypto_err())?;
+
+                    me.write_buf.extend_from_slice(&len_piece);
+                    me.write_buf.extend_from_slice(&data_piece);
+                    let total = me.write_buf.len();
+                    debug_assert!(total > head_len);
+                    self.write_state = WriteState::PendingChunk(consume_len, (total, 0));
                 }
                 WriteState::PendingSalt(total, written) => {
                     let me = &mut *self;

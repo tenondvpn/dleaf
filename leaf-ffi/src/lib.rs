@@ -351,6 +351,20 @@ pub extern "C" fn leaf_tun_stats() -> *mut c_char {
     into_c_string(leaf::tun_stats())
 }
 
+/// Why the TUN inbound last ended (which task, which error); taken and cleared on read, empty if none.
+/// Release the result with `free_status`.
+#[no_mangle]
+pub extern "C" fn leaf_tun_exit_reason() -> *mut c_char {
+    into_c_string(leaf::tun_exit_reason())
+}
+
+/// Recent connections as JSON lines (host, port, route, why, timings); drained on read.  Empty unless FLOW_LOG=1.
+/// Release the result with `free_status`.
+#[no_mangle]
+pub extern "C" fn leaf_flow_log_drain() -> *mut c_char {
+    into_c_string(leaf::flow_log_drain())
+}
+
 /// Node list as JSON. Release the result with `free_status`.
 #[no_mangle]
 pub extern "C" fn get_nodes() -> *mut c_char {
