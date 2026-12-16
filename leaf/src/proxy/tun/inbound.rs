@@ -185,6 +185,68 @@ fn mark_windows_tun_runtime_active() -> WindowsTunRuntimeGuard {
     WindowsTunRuntimeGuard
 }
 
+fn ipv4_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// If `pkt` is an IPv4 UDP packet destined to port 443 (QUIC), build an RFC 792
+/// ICMP Destination Unreachable / Port Unreachable (Type 3, Code 3) reply so
+/// the OS immediately returns ECONNREFUSED and apps (e.g. Facebook mvfst)
+/// fall back to TCP 443 in <1ms instead of waiting seconds for QUIC timeout.
+fn build_icmp_port_unreachable_v4(pkt: &[u8]) -> Option<Vec<u8>> {
+    if pkt.len() < 28 || (pkt[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+    if ihl < 20 || pkt.len() < ihl + 8 {
+        return None;
+    }
+    if pkt[9] != 17 {
+        // Not UDP
+        return None;
+    }
+    let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+    if dst_port != 443 {
+        return None;
+    }
+    let quoted_len = ihl + 8;
+    let total_len = 20 + 8 + quoted_len;
+    let mut out = vec![0u8; total_len];
+
+    // IPv4 header (20 bytes): swap src and dst IP, protocol = 1 (ICMP)
+    out[0] = 0x45;
+    out[1] = 0x00;
+    out[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    out[4..6].copy_from_slice(&0u16.to_be_bytes());
+    out[6..8].copy_from_slice(&0u16.to_be_bytes());
+    out[8] = 64; // TTL
+    out[9] = 1; // ICMP
+    out[12..16].copy_from_slice(&pkt[16..20]); // src = original dst
+    out[16..20].copy_from_slice(&pkt[12..16]); // dst = original src
+    let ip_cksum = ipv4_checksum(&out[0..20]);
+    out[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+
+    // ICMP header (8 bytes): Type=3 (Dest Unreachable), Code=3 (Port Unreachable)
+    out[20] = 3;
+    out[21] = 3;
+    out[28..total_len].copy_from_slice(&pkt[0..quoted_len]);
+    let icmp_cksum = ipv4_checksum(&out[20..total_len]);
+    out[22..24].copy_from_slice(&icmp_cksum.to_be_bytes());
+    Some(out)
+}
+
 async fn handle_inbound_stream(
     stream: netstack::TcpStream,
     local_addr: SocketAddr,
@@ -557,14 +619,36 @@ pub fn new(
         let mut futs: Vec<Runner> = Vec::new();
 
         // Reads packet from stack and sends to TUN.
+        let (icmp_tx, mut icmp_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+
         futs.push(Box::pin(async move {
             let mut pkt_count: u64 = 0;
             let mut byte_count: u64 = 0;
             let mut last_report = Instant::now();
             let mut fails: u32 = 0;
             let mut end = String::from("stack->tun: stream ended (None)");
-            while let Some(pkt) = stack_stream.next().await {
-                if let Ok(pkt) = pkt {
+            let mut icmp_open = true;
+            loop {
+                let maybe_pkt: Option<Vec<u8>> = tokio::select! {
+                    biased;
+                    icmp = icmp_rx.recv(), if icmp_open => {
+                        match icmp {
+                            Some(p) => Some(p),
+                            None => {
+                                icmp_open = false;
+                                continue;
+                            }
+                        }
+                    }
+                    item = stack_stream.next() => {
+                        match item {
+                            Some(Ok(p)) => Some(p),
+                            Some(Err(_)) => continue,
+                            None => break,
+                        }
+                    }
+                };
+                if let Some(pkt) = maybe_pkt {
                     pkt_count += 1;
                     byte_count += pkt.len() as u64;
                     let pkt_len = pkt.len();
@@ -614,6 +698,14 @@ pub fn new(
             let mut end = String::from("tun->stack: utun stream ended (None)");
             while let Some(pkt) = tun_stream.next().await {
                 if let Ok(pkt) = pkt {
+                    if option::drop_quic() {
+                        if let Some(icmp_reply) = build_icmp_port_unreachable_v4(&pkt) {
+                            option::tun_stats::UDP_DROP443
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let _ = icmp_tx.try_send(icmp_reply);
+                            continue;
+                        }
+                    }
                     pkt_count += 1;
                     byte_count += pkt.len() as u64;
                     let pkt_len = pkt.len();
