@@ -542,6 +542,35 @@ pub unsafe extern "C" fn Java_leaf_example_aleaf_SimpleVpnService_dnsProbe(
 
 #[allow(non_snake_case)]
 #[no_mangle]
+pub unsafe extern "C" fn Java_leaf_example_aleaf_SimpleVpnService_popControlEvent(
+    env: JNIEnv,
+    _: JClass,
+) -> sys::jstring {
+    let ev = match catch_unwind(AssertUnwindSafe(|| {
+        leaf::common::control_tag::pop_event().unwrap_or_default()
+    })) {
+        Ok(s) => s,
+        Err(_) => String::new(),
+    };
+    java_string(env, ev)
+}
+
+#[allow(non_snake_case)]
+#[no_mangle]
+pub unsafe extern "C" fn Java_leaf_example_aleaf_SimpleVpnService_setControlUserIdNative(
+    env: JNIEnv,
+    _: JClass,
+    user_id: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(uid) = jstring_to_string(env, user_id) {
+            leaf::common::control_tag::set_user_id(uid);
+        }
+    }));
+}
+
+#[allow(non_snake_case)]
+#[no_mangle]
 pub unsafe extern "C" fn Java_com_leaf_example_aleaf_SimpleVpnService_startP2PConnector(
     env: JNIEnv,
     _: JClass,
